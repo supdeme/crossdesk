@@ -26,3 +26,27 @@ jobs:
           fi
           git merge --no-edit upstream/main
           git push origin main
+      - name: Mirror latest upstream release (tags + assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          UPSTREAM=kunkundi/crossdesk
+          TAG=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          echo "upstream latest release tag: $TAG"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "already mirrored: $TAG"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "CrossDesk $TAG（镜像备份）" \
+            --notes "镜像自 $UPSTREAM 的 $TAG 发布包。文件名与内容均未改动。" \
+            --latest
+          mkdir -p /tmp/assets
+          gh release download "$TAG" --repo "$UPSTREAM" --dir /tmp/assets --pattern "*" || true
+          if ls /tmp/assets/* >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            echo "uploaded $(ls /tmp/assets | wc -l) assets"
+          else
+            echo "upstream has no binary assets"
+          fi
