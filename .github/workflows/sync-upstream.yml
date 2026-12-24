@@ -1,28 +1,69 @@
 name: Sync fork with upstream
+
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * *"   # UTC 03:17 = Beijing 11:17
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout fork
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
-          ref: main
           fetch-depth: 0
-      - name: Merge upstream main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Align repo with upstream (keep fork workflows)
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/kunkundi/crossdesk.git || true
-          git fetch upstream main
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date with upstream."
+          git remote add upstream https://github.com/kunkundi/crossdesk.git
+          git fetch --depth=1 upstream main
+          BEFORE=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          git read-tree -u --reset FETCH_HEAD
+          rm -rf .github/workflows
+          git checkout "$BEFORE" -- .github/workflows 2>/dev/null || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "already up to date with upstream $UPSTREAM_SHA"
             exit 0
           fi
-          git merge --no-edit upstream/main
-          git push origin main
+          git commit -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}"
+          git push origin HEAD:main
+
+      - name: Mirror latest stable upstream release (tags + assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          UPSTREAM=kunkundi/crossdesk
+          TAG=$(gh release list --repo "$UPSTREAM" --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          if [ -z "$TAG" ]; then
+            echo "upstream has no stable release, skip mirroring"; exit 0
+          fi
+          echo "upstream latest stable tag: $TAG"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "already mirrored: $TAG"; exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "crossdesk $TAG (mirror)" \
+            --notes "Mirror of $UPSTREAM release $TAG. File names and contents unchanged." \
+            --latest
+          mkdir -p /tmp/assets
+          gh release download "$TAG" --repo "$UPSTREAM" --dir /tmp/assets --pattern "*" || true
+          COUNT=$(ls -1 /tmp/assets 2>/dev/null | wc -l)
+          if [ "$COUNT" -gt 0 ]; then
+            find /tmp/assets -maxdepth 1 -type f | sort | split -l 8 - /tmp/chunk_
+            for c in /tmp/chunk_*; do
+              gh release upload "$TAG" $(tr '\n' ' ' < "$c") --repo "$GITHUB_REPOSITORY" --clobber || true
+            done
+            echo "uploaded assets: $COUNT"
+          else
+            echo "no assets to upload"
+          fi
