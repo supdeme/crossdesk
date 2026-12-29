@@ -163,7 +163,8 @@ void RequestDisplayKeyFrame(gui_detail::RemoteSession& session, int display) {
     if (session.wayland_share_ended_) return;
   }
   const auto& id = session.lan_session_ ? session.lan_session_->remote_id : session.remote_id_;
-  const auto stream = MakeDisplayStreamId(display);
+  const auto stream = session.displays_.Stream(display);
+  if (stream.empty()) return;
   MiniRtcRequestRemoteVideoKeyFrame(session.peer_, id.data(), id.size(), stream.c_str());
 }
 
@@ -1169,6 +1170,7 @@ void SendDisplayResolution(gui_detail::RemoteSession& session, const DisplayReso
   RemoteAction action{};
   action.type = ControlType::display_resolution;
   action.resolution_change = change;
+  if (!session.displays_.Stamp(action)) return;
   const auto message = action.to_json();
   const int result = MiniRtcSendReliableDataFrame(session.peer_, message.data(), message.size(),
                                                   session.control_data_label_.c_str());
@@ -1690,6 +1692,7 @@ struct GuiApplication::StreamView {
   std::optional<PendingDetach> detach_after_switch;
   int pending_dock = -1;
   std::vector<int> subscribed_displays;
+  uint64_t subscription_revision = 0;
   std::chrono::steady_clock::time_point retry_display_subscription{};
 
   CursorImageCache<CursorTexture> cursor_textures;
@@ -7018,7 +7021,7 @@ void GuiApplication::ResetRemoteCapture(RemoteSession& session) {
   if (session.capture_state_ != State::ResetPending) return;
   session.received_display_ = -1;
   session.first_frame_retry_ = {};
-  session.display_windows_.Reset();
+  if (!session.displays_.Live()) session.display_windows_.Reset();
   {
     std::lock_guard lock(session.video_frame_mutex_);
     session.ResetVideoFramesLocked();
@@ -7122,15 +7125,41 @@ void GuiApplication::BindStreamSession(StreamView& view) {
   view.session->SetVideoRenderer(view.renderer);
 }
 
-void GuiApplication::BeginStreamRecovery(StreamView& view, bool timed_out) {
+namespace {
+void LogStreamTimeout(gui_detail::RemoteSession& session, const char* reason) {
+  const auto path = session.traversal_mode_.load();
+  const auto stats = session.net_traffic_stats_.Load();
+  const auto codecs = session.net_traffic_stats_.LoadVideoCodecs();
+  const auto decoded = session.received_video_stats_.Get();
+  bool host_info;
+  {
+    std::lock_guard lock(session.remote_version_mutex_);
+    host_info = session.remote_host_info_received_;
+  }
+  // Record presence only. Host-supplied strings and endpoint addresses do
+  // not belong in this diagnostic.
+  LOG_WARN("{}: join={} path={} turn={} recent_report={} video_rtp={} audio_rtp={} "
+           "data_rtp={} rtt_ms={} host_info={} capture_reported={} encoder_reported={} "
+           "decoder_reported={} decoded={}x{}",
+           reason, session.join_attempt_,
+           path == MiniRtcTraversalP2P ? "p2p" : path == MiniRtcTraversalRelay ? "relay" : "unknown",
+           stats.relay_protocol[0] ? stats.relay_protocol : "-", session.net_traffic_stats_.HasRecentReport(),
+           stats.video_inbound_stats.rtp_packet_count, stats.audio_inbound_stats.rtp_packet_count,
+           stats.data_inbound_stats.rtp_packet_count, stats.rtt_ms, host_info,
+           !codecs.capture_method.empty(), !codecs.remote_encoder.empty(),
+           !codecs.local_decoder.empty(), decoded.width, decoded.height);
+}
+}  // namespace
+
+void GuiApplication::BeginStreamRecovery(StreamView& view, const char* timeout_error) {
   const auto& props = view.session;
   const auto& id = props->remote_id_;
   if (props->closing_ || !props->was_connected_ || !props->join_attempt_ ||
       pending_reconnects_.count(id) ||
-      props->connection_status_ != (timed_out ? MiniRtcConnectionConnected : MiniRtcConnectionFailed))
+      props->connection_status_ != (timeout_error ? MiniRtcConnectionConnected : MiniRtcConnectionFailed))
     return;
 
-  if (timed_out) props->join_error_ = "对端未响应，请确认设备在线后重试。";
+  if (timeout_error) props->join_error_ = timeout_error;
   props->recovery_from_ = props->join_attempt_;
   view.restore_display = props->selected_display_;
   view.recovery_audio = props->audio_capture_button_pressed_;
@@ -7156,12 +7185,13 @@ void GuiApplication::BeginStreamRecovery(StreamView& view, bool timed_out) {
   view.window->set_has_frame(false);
   view.window->set_disconnect_lock_pending(false);
   CloseRemoteSession(props);
-  if (timed_out) ResetRemoteSessionResources(props);
+  if (timeout_error) ResetRemoteSessionResources(props);
   props->SetVideoRenderer(nullptr);
 }
 
 void GuiApplication::SyncStreamRecovery(StreamView& view) {
   using namespace std::chrono;
+  static constexpr char kFrameTimeout[] = "等待远端画面超时，请重新连接。";
   const auto& props = view.session;
   const auto& id = props->remote_id_;
   const auto now = steady_clock::now();
@@ -7169,37 +7199,57 @@ void GuiApplication::SyncStreamRecovery(StreamView& view) {
   auto& stream = view.window;
 
   using State = gui_detail::StreamLiveness::State;
+  using Video = gui_detail::StreamLiveness::Video;
   const bool paused = props->preview_subscription_supported_ &&
       props->preview_requested_.request_id && props->preview_requested_.fps == 0;
   const bool monitor = !paused && !props->closing_ && !props->recovery_from_ &&
       props->connection_status_ == MiniRtcConnectionConnected;
-  const auto state = props->stream_liveness_.Poll(monitor, now);
-  if (state == State::Waiting) {
+  auto video = Video::Inactive;
+  if (stream->get_has_frame()) {
+    video = Video::Presented;
+  } else if (monitor && props->primary_video_expected_ && !props->CapturePaused() &&
+             !props->lan_session_ && !props->wall_managed_ && props->join_attempt_ &&
+             stream->get_video_warning().empty() && view.Visible()) {
+    video = Video::Expected;
+  }
+  const auto state = props->stream_liveness_.Poll(monitor, now, video);
+  const bool frame_overdue = state == State::FirstFrameOverdue;
+  const bool manual = std::exchange(view.retry_requested, false);
+  if (state == State::Waiting || (frame_overdue && !manual)) {
     if (!view.waiting_for_peer) {
       view.waiting_for_peer = true;
       if (controlled_remote_id_ == id) ReleaseControl();
-      // Re-arm the normal keyframe retries even though the old image is cached.
-      stream->set_has_frame(false);
-      props->received_display_ = -1;
-      if (props->primary_video_expected_) RequestDisplayKeyFrame(*props, props->selected_display_);
+      if (!frame_overdue) {
+        // Re-arm the normal keyframe retries even though the old image is cached.
+        stream->set_has_frame(false);
+        props->received_display_ = -1;
+        if (props->primary_video_expected_) RequestDisplayKeyFrame(*props, props->selected_display_);
+      }
     }
-    stream->set_recovery_text(UiText(localization::Literal("正在等待远端设备响应…", language)));
+    // Keep requesting keyframes until the user retries or a late frame arrives.
+    if (frame_overdue && !stream->get_recovery_retry())
+      LogStreamTimeout(*props, "Remote stream waiting for first frame");
+    stream->set_recovery_retry(frame_overdue);
+    if (frame_overdue) stream->set_recovery_button(UiText(localization::signal_reconnect[language]));
+    stream->set_recovery_text(UiText(localization::Literal(
+        frame_overdue ? kFrameTimeout : "正在等待远端设备响应…", language)));
     return;
   }
   if (view.waiting_for_peer) {
     // A probe can return before video resumes. Don't reveal the pre-outage
     // desktop or accept input over it while waiting for the new keyframe.
     if (state == State::Active && monitor && props->primary_video_expected_ &&
-        (props->received_display_ < 0 || !stream->get_has_frame())) {
+        !stream->get_recovery_retry() && (props->received_display_ < 0 || !stream->get_has_frame())) {
       stream->set_recovery_text(UiText(localization::receiving_screen[language]));
       return;
     }
     view.waiting_for_peer = false;
     stream->set_recovery_text("");
+    stream->set_recovery_retry(false);
   }
   const bool timed_out = state == State::TimedOut;
   if (timed_out) {
-    LOG_WARN("Remote stream timed out without inbound traffic or RTT replies");
+    LogStreamTimeout(*props, "Remote stream timed out without inbound traffic or RTT replies");
     if (props->lan_session_ || props->wall_managed_ || !props->join_attempt_) {
       DisconnectSession(id);
       return;
@@ -7207,15 +7257,17 @@ void GuiApplication::SyncStreamRecovery(StreamView& view) {
   }
 
   using Retry = RemoteSession::IceRetry;
-  if (!timed_out && !props->recovery_from_ && props->ice_retry_ == Retry::Idle) return;
+  if (!timed_out && !frame_overdue && !props->recovery_from_ && props->ice_retry_ == Retry::Idle) return;
   const auto retry = props->ice_retry_.exchange(Retry::Idle);
-  const bool manual = std::exchange(view.retry_requested, false);
   if (exit_ || server_switching_ || !IdConnectionsAllowed() || !props->stream_window_open_ ||
       props->lan_session_ || props->wall_managed_ || props->remote_close_pending_ ||
       props->remote_trust_rejected_ || FindRemoteSession(id) != props) return;
 
   const bool starting = !props->recovery_from_;
-  if (starting) BeginStreamRecovery(view, timed_out && retry == Retry::Idle);
+  if (starting) {
+    const char* timeout_error = frame_overdue ? kFrameTimeout : "对端未响应，请确认设备在线后重试。";
+    BeginStreamRecovery(view, retry == Retry::Idle ? timeout_error : nullptr);
+  }
   if (!props->recovery_from_) return;
   const auto auth = props->connection_auth_.Get();
   bool automatic = false;
@@ -7291,7 +7343,8 @@ void GuiApplication::SyncStreamRecovery(StreamView& view) {
       view.recovery_deadline = now + seconds(15);
     failed = now >= view.recovery_deadline;
     if (failed) {
-      props->join_error_ = "等待远端画面超时，请重新连接。";
+      LogStreamTimeout(*props, "Reconnected stream timed out waiting for first frame");
+      props->join_error_ = kFrameTimeout;
       message = localization::Literal(props->join_error_, language);
       CloseRemoteSession(props);
     } else {
@@ -7651,11 +7704,13 @@ bool GuiApplication::SwitchStreamDisplay(StreamView& view, int slot, bool dock) 
   action.d = slot;
   const auto& channel = reliable ? props->control_data_label_ : props->data_label_;
   const auto send = reliable ? MiniRtcSendReliableDataFrame : MiniRtcSendDataFrame;
-  if (!props->display_input_supported_ && props->legacy_display_input_.Target() >= 0) {
+  if (!props->displays_.Live() && !props->display_input_supported_ &&
+      props->legacy_display_input_.Target() >= 0) {
     if (!props->legacy_display_input_.Select(props->peer_, slot)) return false;
-  } else {
-    const auto message = action.to_json();
-    if (send(props->peer_, message.data(), message.size(), channel.c_str()) != 0) return false;
+  } else if (!props->displays_.Send(std::move(action), [&](const auto& message) {
+    return send(props->peer_, message.data(), message.size(), channel.c_str()) == 0;
+  })) {
+    return false;
   }
   LOG_DEBUG("Requested display {} for {} on {}", slot + 1, props->remote_id_, channel);
   view.detach_after_switch.reset();
@@ -7723,6 +7778,7 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
     const auto slot = it->first;
     auto& display = it->second;
     if (!available || size_t(slot) >= count || slot == selected ||
+        (session.displays_.Live() && session.displays_.Stream(slot) != display.frame->stream) ||
         (docked && slot == dock) || !display.window->window().is_visible()) {
       if (controlled_remote_id_ == session.remote_id_ && ui_->input_display == slot)
         ReleaseControl();
@@ -7827,17 +7883,20 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
   if (!available) {
     view.subscribed_displays.clear();
     session.display_windows_.Reset();
-  } else if (requested != view.subscribed_displays && session.peer_ &&
-             now >= view.retry_display_subscription) {
+  } else if (session.peer_ && now >= view.retry_display_subscription &&
+             (requested != view.subscribed_displays ||
+              view.subscription_revision != session.displays_.Revision())) {
     RemoteAction action{};
     action.type = ControlType::display_windows;
     action.window_displays = requested;
     action.separate_display_cursor = true;
+    if (!session.displays_.Stamp(action)) return;
     const auto message = action.to_json();
     if (MiniRtcSendReliableDataFrame(session.peer_, message.data(), message.size(),
-                                     session.control_data_label_.c_str()) == 0)
+                                     session.control_data_label_.c_str()) == 0) {
       view.subscribed_displays = std::move(requested);
-    else
+      view.subscription_revision = action.display_revision;
+    } else
       view.retry_display_subscription = now + std::chrono::milliseconds(250);
   }
   if (view.display_windows.empty() && view.subscribed_displays.empty())
@@ -7898,6 +7957,7 @@ void GuiApplication::SyncStreamDisplayTabs(StreamView& view, bool connected) {
   tab_labels.reserve(display_info.size());
   for (size_t index = 0; index < display_info.size(); ++index) {
     if (fixed_display && int(index) != *fixed_display) continue;
+    if (props->displays_.Live() && props->displays_.Stream(int(index)).empty()) continue;
     if (linux_host && (display_info[index].width <= 0 || display_info[index].height <= 0)) continue;
     const auto& name = display_info[index].name;
     auto full_name = UiText(localization::FormatDisplayLabel(index, name, localization_language_index_));
@@ -8318,7 +8378,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   const auto codecs = props->net_traffic_stats_.LoadVideoCodecs();
   const bool hevc_timeout = status == MiniRtcConnectionConnected &&
       !codecs.hevc_timeout_stream.empty() &&
-      codecs.hevc_timeout_stream == MakeDisplayStreamId(props->selected_display_);
+      codecs.hevc_timeout_stream == props->displays_.Stream(props->selected_display_);
   stream->set_video_warning(UiText(wayland_share_ended
       ? localization::wayland_share_ended[localization_language_index_]
       : hevc_timeout ? localization::remote_hevc_timeout[localization_language_index_]
