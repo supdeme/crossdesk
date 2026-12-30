@@ -5,8 +5,8 @@ import { UiRadius } from "ui_radius.slint";
 import { RoundedLineEdit } from "rounded_line_edit.slint";
 import { ScrollView, Slider, CheckBox, Spinner } from "std-widgets.slint";
 import { WorkbenchButton } from "workbench_controls.slint";
-import { SettingsSelect, SettingsButton } from "settings_controls.slint";
-import { KeyboardMappingDialog, MappingStrings } from "keyboard_mapping.slint";
+import { SettingsSelect } from "settings_controls.slint";
+import { KeyboardMappingDialog, MappingStrings, KeyReplacement } from "keyboard_mapping.slint";
 import { RemoteCursor, AdjustedPointer, StreamCursorSprite, HostCursorPosition, CursorDisplaySize } from "remote_cursor.slint";
 import { DetailPopup, DetailPopupRow, EndpointPopup } from "detail_popup.slint";
 import { FontAwesomeIcons, IconButton, PrimaryButton, SecondaryButton, DialogSurface, ImGuiFontStyle, ControlStyle, ButtonStyle, ScrollingText, HoverTooltip, ToggleSwitch } from "common.slint";
@@ -45,7 +45,6 @@ export global StreamStrings {
     in-out property <string> game-mode-exit-hint: StreamStrings.exit-game-mode;
     in-out property <string> mouse-sensitivity: "Pointer sensitivity";
     in-out property <string> wheel-sensitivity: "Scroll sensitivity";
-    in-out property <string> keyboard: "Keyboard";
     in-out property <string> invert-wheel: "Reverse scroll direction";
     in-out property <string> global-keyboard-hook: "Forward system shortcuts";
     in-out property <string> follow-controller-window: "Match window";
@@ -591,7 +590,8 @@ component DisplayTabs inherits Rectangle {
         changed viewport-x => { root.hovered-open = -1; root.hovered-label = -1; }
         strip := HorizontalLayout {
             y: root.multiple ? (root.height - self.height) / 2 : 3px;
-            height: clamp(root.height - (root.multiple ? 6px : 3px), 0px, 29px);
+            height: clamp(root.height - (root.multiple ? 6px : 3px), 0px,
+                root.multiple || root.windows-titlebar ? 29px : root.height);
             spacing: 4px;
             width: self.preferred-width;
             for short-label[index] in root.labels: Rectangle {
@@ -791,6 +791,7 @@ component StreamTitlebar inherits Rectangle {
     in property <bool> custom-titlebar;
     in property <bool> windows-titlebar;
     in property <length> windows-buttons-width;
+    in property <length> native-buttons-width;
     in property <bool> window-active;
     in property <bool> window-maximized;
     in property <[string]> displays;
@@ -804,9 +805,10 @@ component StreamTitlebar inherits Rectangle {
     in property <bool> tab-detach-preview;
     in property <bool> show-fullscreen-button;
     in property <string> display-window-tooltip;
-    private property <bool> draws-caption: root.custom-titlebar || root.windows-titlebar;
+    private property <bool> draws-caption: root.custom-titlebar || root.windows-titlebar || root.native-buttons-width > 0px;
     private property <length> caption-controls-width: root.windows-titlebar
-        ? root.windows-buttons-width : LinuxTitlebarStyle.controls-width(true);
+        ? root.windows-buttons-width : root.native-buttons-width > 0px
+        ? root.native-buttons-width : LinuxTitlebarStyle.controls-width(true);
     out property <length> tabs-width: title-tabs.visible ? title-tabs.width : 0px;
     out property <bool> tab-dragging: title-tabs.drag-active;
     callback stream-title-drag(int, length, length);
@@ -822,11 +824,17 @@ component StreamTitlebar inherits Rectangle {
     }
 
     // Paint the full caption over the video surface, including the button area.
-    if root.windows-titlebar: Rectangle {
+    if root.windows-titlebar || root.native-buttons-width > 0px: Rectangle {
         x: 0px;
         width: parent.width;
         height: parent.height;
         background: title-tabs.background;
+    }
+    // ArkUI handles native drags. Only the blank caption accepts a double-click.
+    if root.native-buttons-width > 0px: TouchArea {
+        x: root.tabs-width;
+        width: max(0px, parent.width - self.x - root.native-buttons-width);
+        double-clicked => { root.toggle-maximize-stream-window(); }
     }
     if root.windows-titlebar: HorizontalLayout {
         x: parent.width - self.width;
@@ -954,8 +962,11 @@ component DisplayFullscreenExit inherits Rectangle {
     accessible-label: StreamStrings.exit-fullscreen;
     accessible-action-default => { root.exit-fullscreen(); }
 
+    changed visible => {
+        if !root.visible { root.introductory = true; root.revealed = false; }
+    }
     Timer {
-        interval: 3s; running: root.introductory;
+        interval: 3s; running: root.visible && root.introductory;
         triggered => { root.introductory = false; }
     }
     Timer {
@@ -1037,6 +1048,8 @@ export component DisplayWindow inherits Window {
     in property <string> display-full-name;
     in property <bool> show-display-tab;
     in property <bool> custom-titlebar;
+    in property <length> client-titlebar-height: root.custom-titlebar ? LinuxTitlebarStyle.height : 0px;
+    in property <length> native-buttons-width;
     in property <bool> windows-titlebar;
     in property <bool> window-maximized;
     in property <bool> fullscreen-enabled;
@@ -1044,7 +1057,7 @@ export component DisplayWindow inherits Window {
     in property <length> windows-buttons-width: 138px;
     out property <length> windows-tabs-width: titlebar.visible ? titlebar.tabs-width : 0px;
     private property <length> titlebar-height: !root.show-display-tab || root.fullscreen-enabled ? 0px
-        : root.windows-titlebar ? root.windows-caption-height : LinuxTitlebarStyle.height;
+        : root.windows-titlebar ? root.windows-caption-height : max(root.client-titlebar-height, LinuxTitlebarStyle.height);
     callback stream-title-drag(int, length, length);
     callback minimize-stream-window();
     callback toggle-maximize-stream-window();
@@ -1096,8 +1109,15 @@ export component DisplayWindow inherits Window {
     out property <length> video-area-width: video.width;
     out property <length> video-area-height: video.height;
     out property <length> video-area-top: video.y;
+    pure callback is-local-control-area(length, length) -> bool;
+    is-local-control-area(pointer-x, pointer-y) => {
+        return fullscreen-exit.visible
+            && pointer-x >= fullscreen-exit.x && pointer-x < fullscreen-exit.x + fullscreen-exit.width
+            && pointer-y >= fullscreen-exit.y && pointer-y < fullscreen-exit.y + fullscreen-exit.height;
+    }
+    out property <bool> pointer-in-window: pointer.has-hover;
     callback keyboard-pointer-inside() -> bool;
-    keyboard-pointer-inside => { return pointer.has-hover; }
+    keyboard-pointer-inside => { return root.pointer-in-window; }
     callback keyboard-focus-changed(bool);
     callback pointer-input(PointerEventButton, PointerEventKind, length, length, bool);
     callback scroll-input(length, length, length, length, bool);
@@ -1126,6 +1146,7 @@ export component DisplayWindow inherits Window {
             custom-titlebar: root.custom-titlebar;
             windows-titlebar: root.windows-titlebar;
             windows-buttons-width: root.windows-buttons-width;
+            native-buttons-width: root.native-buttons-width;
             window-active: root.window-active;
             window-maximized: root.window-maximized;
             displays: [root.display-label];
@@ -1140,7 +1161,8 @@ export component DisplayWindow inherits Window {
             toggle-maximize-stream-window => { root.toggle-maximize-stream-window(); }
             close-stream-window => { root.close-stream-window(); }
         }
-        if root.fullscreen-enabled: DisplayFullscreenExit {
+        fullscreen-exit := DisplayFullscreenExit {
+            visible: root.fullscreen-enabled;
             width: min(parent.width, self.preferred-width);
             x: (parent.width - self.width) / 2; y: 0px; z: 102;
             exit-fullscreen => { root.toggle-fullscreen(); }
@@ -1225,6 +1247,8 @@ export component StreamWindow inherits Window {
     default-font-size: ImGuiFontStyle.base;
 
     in property <bool> custom-titlebar: false;
+    in property <length> client-titlebar-height: root.custom-titlebar ? LinuxTitlebarStyle.height : 0px;
+    in property <length> native-buttons-width;
     in property <bool> windows-titlebar;
     private property <bool> draws-caption: root.custom-titlebar || root.windows-titlebar;
     in property <length> windows-caption-height: 30px;
@@ -1250,7 +1274,7 @@ export component StreamWindow inherits Window {
     in property <bool> window-active: true;
     in property <bool> window-maximized: false;
     out property <bool> video-input-focused: input-focus.has-focus;
-    private property <bool> pointer-in-window: window-pointer.has-hover
+    out property <bool> pointer-in-window: window-pointer.has-hover
         && window-pointer.mouse-x >= 0px && window-pointer.mouse-x < window-pointer.width
         && window-pointer.mouse-y >= 0px && window-pointer.mouse-y < window-pointer.height;
     callback keyboard-pointer-inside() -> bool;
@@ -1321,7 +1345,11 @@ export component StreamWindow inherits Window {
     in property <bool> mapping-device;
     in property <string> mapping-error;
     in property <string> mapping-platform;
-    callback mapping-command(string, int);
+    in property <[string]> mapping-from-keys;
+    in property <[string]> mapping-to-keys;
+    in property <[KeyReplacement]> mapping-replacements;
+    in property <bool> mapping-can-add;
+    callback mapping-command(string, int, int);
     out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.mapping-open;
     changed unlock-dialog-visible => { if root.unlock-dialog-visible { root.mapping-open = false; } }
     callback dismiss-privacy-unlock;
@@ -1404,6 +1432,7 @@ export component StreamWindow inherits Window {
     in property <bool> native-cursor-transparent: false;
     in property <bool> sensitivity-capture-enabled: false;
     in property <bool> sensitivity-capture-active: false;
+    private property <bool> sensitivity-drag-handoff;
     callback pointer-left-video;
     out property <bool> remote-cursor-over-frame: cursor-bitmap.over-frame;
     in property <float> remote-cursor-bitmap-scale: 1;
@@ -1698,7 +1727,7 @@ export component StreamWindow inherits Window {
     private property <length> video-menu-width: min(320px, video.width - 8px);
     private property <length> settings-content-height:
         2 * 10px + StreamSettingsStyle.labeled-row-height
-        + 5 * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
+        + 4 * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
         + (root.remote-resolution-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing
             + StreamSettingsStyle.toggle-row-height + StreamSettingsStyle.item-spacing : 0px)
         + (root.remote-scale-options.length > 1 ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
@@ -1840,6 +1869,7 @@ export component StreamWindow inherits Window {
                 if view-only-button.has-hover { return view-only-button.tooltip-info; }
                 if root.shortcuts-visible && shortcut-button.has-hover { return shortcut-button.tooltip-info; }
                 if root.privacy-visible && privacy-button.has-hover { return privacy-button.tooltip-info; }
+                if mapping-button.has-hover { return mapping-button.tooltip-info; }
                 if video-button.has-hover { return video-button.tooltip-info; }
                 if cursor-button.has-hover { return cursor-button.tooltip-info; }
                 if root.game-mouse-available && game-button.has-hover { return game-button.tooltip-info; }
@@ -1876,7 +1906,8 @@ export component StreamWindow inherits Window {
     private property <length> control-press-x: 0px;
     private property <length> control-press-y: 0px;
     out property <length> windowed-titlebar-height:
-        root.native-display-tabs ? 0px : root.windows-titlebar ? root.windows-caption-height : LinuxTitlebarStyle.height;
+        root.native-display-tabs ? 0px : root.windows-titlebar ? root.windows-caption-height
+        : max(root.client-titlebar-height, LinuxTitlebarStyle.height);
     private property <length> titlebar-height: root.fullscreen-enabled ? 0px : root.windowed-titlebar-height;
     callback begin-control-drag(length, length);
     callback move-control-drag(length, length);
@@ -1903,6 +1934,7 @@ export component StreamWindow inherits Window {
 
     // Clear UI input ownership when C++ releases the remote input.
     public function reset-pressed-input() {
+        root.sensitivity-drag-handoff = false;
         root.remote-left-down = false;
         root.remote-right-down = false;
         root.remote-middle-down = false;
@@ -1934,12 +1966,19 @@ export component StreamWindow inherits Window {
             : button == PointerEventButton.forward ? root.remote-forward-down : false;
     }
 
+    public function hand-off-sensitivity-drag(button: PointerEventButton) {
+        // Keep the original TouchArea and its grab until the last button is up.
+        root.sensitivity-drag-handoff = true;
+        root.set-remote-button(button, true);
+    }
+
     public function set-remote-button(button: PointerEventButton, down: bool) {
         if button == PointerEventButton.left { root.remote-left-down = down; }
         if button == PointerEventButton.right { root.remote-right-down = down; }
         if button == PointerEventButton.middle { root.remote-middle-down = down; }
         if button == PointerEventButton.back { root.remote-back-down = down; }
         if button == PointerEventButton.forward { root.remote-forward-down = down; }
+        if !root.remote-pointer-active { root.sensitivity-drag-handoff = false; }
     }
 
     function clear-control-handoff() {
@@ -2169,6 +2208,7 @@ export component StreamWindow inherits Window {
             custom-titlebar: root.custom-titlebar;
             windows-titlebar: root.windows-titlebar;
             windows-buttons-width: root.windows-buttons-width;
+            native-buttons-width: root.native-buttons-width;
             window-active: root.window-active;
             window-maximized: root.window-maximized;
             displays: root.displays;
@@ -2400,7 +2440,7 @@ export component StreamWindow inherits Window {
                     : root.control-docked-left ? -root.control-edge-offset : parent.width - self.width + root.control-edge-offset;
                 y: max(0px, min(root.control-pos-y, parent.height - self.height));
                 width: root.control-visual-expanded
-                    ? min(80px + 7 * root.control-button-step + root.control-shortcut-width + root.control-cursor-width
+                    ? min(80px + 8 * root.control-button-step + root.control-shortcut-width + root.control-cursor-width
                         + root.control-privacy-width + root.control-game-width + root.control-microphone-width + root.control-minimize-width
                         + root.control-disconnect-gap, parent.width)
                     : root.control-toolbar-height;
@@ -2572,11 +2612,30 @@ export component StreamWindow inherits Window {
                     accessible-action-default => { if self.action-enabled { self.clicked(); } }
                     clicked => { root.close-control-menus(); root.toggle-clipboard(); }
                 }
+                mapping-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible;
+                    muted: root.mapping-platform == "";
+                    action-enabled: root.control-expanded && !self.muted;
+                    x: clipboard-button.x + root.control-button-step;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.keyboard;
+                    selected: root.mapping-open;
+                    tooltip: MappingStrings.title;
+                    accessible-role: button;
+                    accessible-label: self.tooltip;
+                    accessible-enabled: self.action-enabled;
+                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    clicked => {
+                        root.close-control-menus();
+                        root.mapping-command("open", -1, 0);
+                    }
+                }
                 video-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded;
-                    x: clipboard-button.x + root.control-button-step;
+                    x: mapping-button.x + root.control-button-step;
                     y: (parent.height - self.height) / 2;
                     icon: "\u{f1de}"; selected: root.video-menu-open;
                     tooltip: StreamStrings.settings;
@@ -3250,23 +3309,6 @@ export component StreamWindow inherits Window {
                             text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable; wrap: word-wrap;
                             color: UiTheme.disabled-text; font-size: 11px;
                         }
-                        StreamSettingRow {
-                            label: StreamStrings.keyboard;
-                            SettingsButton {
-                                width: parent.width; height: StreamSettingsStyle.control-height;
-                                text: MappingStrings.title;
-                                normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
-                                text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
-                                enabled: root.mapping-platform != "";
-                                clicked => { root.mapping-command("open", 0); }
-                                Text {
-                                    x: parent.width - 30px; width: 20px; height: parent.height;
-                                    text: FontAwesomeIcons.angle-right; font-family: "Font Awesome 6 Free";
-                                    font-weight: 900; font-size: 11px; color: parent.enabled ? UiTheme.secondary-text(#5c626c) : UiTheme.disabled-text;
-                                    horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
-                                }
-                            }
-                        }
                         if root.global-keyboard-hook-visible: StreamToggleRow {
                             label: StreamStrings.global-keyboard-hook;
                             checked: root.global-keyboard-hook;
@@ -3352,13 +3394,15 @@ export component StreamWindow inherits Window {
             if root.mapping-open: KeyboardMappingDialog {
                 z: 15;
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                width: min(460px, parent.width - 16px); height: min(self.natural-height, parent.height - 16px);
+                width: min(488px, parent.width - 16px); height: min(self.natural-height, parent.height - 16px);
                 platform: root.mapping-platform; error: root.mapping-error;
                 sources: root.mapping-sources; targets: root.mapping-targets;
                 selections: root.mapping-selected; preset: root.mapping-preset;
                 cross: root.mapping-cross;
                 device: root.mapping-device;
-                command(op, i) => { root.mapping-command(op, i); }
+                from-keys: root.mapping-from-keys; to-keys: root.mapping-to-keys;
+                replacements: root.mapping-replacements; can-add: root.mapping-can-add;
+                command(op, row, i) => { root.mapping-command(op, row, i); }
                 close => { root.mapping-open = false; }
             }
             if (root.warning-text != "" || root.show-resizing-notice) && !root.modal-visible: StreamNotice {
@@ -3584,22 +3628,28 @@ export component StreamWindow inherits Window {
         }
         }
 
-        if (root.game-mouse-active || root.sensitivity-capture-active) && !root.modal-visible: TouchArea {
+        if (root.game-mouse-active || root.sensitivity-capture-active || root.sensitivity-drag-handoff)
+            && !root.modal-visible: TouchArea {
             width: parent.width;
             height: parent.height;
             z: 201;
-            mouse-cursor: none;
-            // Motion comes from the native device. Only edges and wheel use
-            // this surface, including when the confined pointer crosses the toolbar.
+            mouse-cursor: root.sensitivity-drag-handoff ? root.video-mouse-cursor : MouseCursor.none;
+            // Native motion stops at the edge. Continue forwarding absolute
+            // positions from the same grab, relative to the video surface.
             pointer-event(event) => {
-                if event.kind != PointerEventKind.move {
+                if root.sensitivity-drag-handoff {
+                    root.route-remote-pointer(event.button, event.kind, self.mouse-x,
+                        self.mouse-y - content-layer.y - video.y, event.modifiers.shift);
+                } else if event.kind != PointerEventKind.move {
                     root.pointer-shift = event.modifiers.shift;
                     root.pointer-input(event.button, event.kind, 0px, 0px);
                 }
             }
             scroll-event(event) => {
-                root.pointer-shift = event.modifiers.shift;
-                root.scroll-input(event.delta-x, event.delta-y, 0px, 0px);
+                if !root.sensitivity-drag-handoff {
+                    root.pointer-shift = event.modifiers.shift;
+                    root.scroll-input(event.delta-x, event.delta-y, 0px, 0px);
+                }
                 accept
             }
         }

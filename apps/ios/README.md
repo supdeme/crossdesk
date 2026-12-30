@@ -42,7 +42,7 @@ The controller responds to the shared Ed25519 challenge protocol. Its signing se
 
 ## Wake on LAN
 
-Open **Recent connections → … → Wake on LAN**. The [Windows wake guide](../../docs/USER_GUIDE_EN.md#wake-on-lan) covers adapter sharing, relay authorization and reconnecting. A paired desktop relay works with the usual iOS signing configuration.
+**Wake on LAN is hidden in the current iOS build.** Signing with the multicast entitlement alone does not expose the menu item. For builds that show it, see the [Windows wake guide](../../docs/USER_GUIDE_EN.md#wake-on-lan) for adapter sharing and relay authorization. A paired desktop relay works with the usual iOS signing configuration.
 
 For local UDP broadcast on a physical device, enable the [multicast entitlement](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) for the App ID and use a provisioning profile that includes it. Set **Code Signing Entitlements** to `CrossDeskMobile/WakeOnLAN.entitlements` on the app target, or append `CODE_SIGN_ENTITLEMENTS=CrossDeskMobile/WakeOnLAN.entitlements` to the signed device build command. If using an existing entitlement file, merge the multicast key into it. The default build leaves this restricted entitlement off. Allow Local Network access when prompted.
 
@@ -340,8 +340,10 @@ Windows input method can compose hardware keystrokes even with the system
 keyboard panel open. On-screen typing and dictation still use the iPad or
 iPhone input method. Finish or cancel any local composition first.
 
-Open **Key mapping** in the floating menu to adjust the three modifiers on
-an external keyboard. When controlling Windows or Linux, choose **Familiar
+Open **Key mapping** in the floating menu and choose **Add key remapping** to
+replace an external key such as Right Option, F1–F12, Esc, Tab, or an arrow key.
+For example, map Right Option to Win, save, then press Right Option+R to open
+Run on Windows. When controlling Windows or Linux, choose **Familiar
 shortcuts** to send Command+C as Ctrl+C, or **Physical positions** to match the
 positions of the keys on a PC keyboard. When controlling a Mac, you can map
 Control to Command. CrossDesk uses the original keys by default and remembers

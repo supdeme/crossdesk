@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -78,6 +79,9 @@ public:
   RemoteDisplayBinding CaptureBinding(int slot) const;
   void UpdateLiveDisplays(const std::vector<std::string>& controllers, bool force);
 #endif
+#if defined(__APPLE__) || defined(_WIN32)
+  bool CancelRemoteDrag(const std::string& id) { return remote_mouse_buttons_.CancelDrag(id); }
+#endif
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   void CommitViewport() {
     SyncDisplayInfo();
@@ -87,17 +91,17 @@ public:
   int StopScreenCapturer();
   bool ReleaseRemoteMouseButtons();
   bool ReleaseRemoteMouseButtons(const std::string& remote_id,
-                                 unsigned mask = kAllMouseButtons);
+                                 unsigned mask = kAllMouseButtons, int stale_target = -1);
   template <typename Send>
-  InputOutcome ApplyRemoteMouse(const std::string& remote_id, MouseFlag flag,
+  InputOutcome ApplyRemoteMouse(const std::string& remote_id, MouseFlag flag, int display,
                                  Send send) {
 #ifdef _WIN32
     // Focus can change between down and up. Clear both injection paths on
     // every release, even for buttons that do not need native reconciliation.
     if (flag == MouseFlag::right_down || IsMouseButtonUp(flag) || IsSideButton(flag))
-      return ApplyWindowsButton(remote_id, flag, std::move(send));
+      return ApplyWindowsButton(remote_id, flag, display, std::move(send));
 #endif
-    return remote_mouse_buttons_.Apply(remote_id, flag, std::move(send));
+    return remote_mouse_buttons_.Apply(remote_id, flag, std::move(send), [] { return false; }, display);
   }
   void SetKeyboardLayoutMode(KeyboardLayoutMode mode, const MappedTypingKeys& keys) {
     if (keyboard_capturer_) keyboard_capturer_->SetMappedKeys(keys);
@@ -123,6 +127,7 @@ public:
   // during final destruction after the input dispatcher has been stopped.
   int StopMouseController(bool force = false);
 #if defined(__linux__) && !defined(__OHOS__)
+  void PreauthorizeWayland();
   void SetXWaylandKeyboardWindow(unsigned long xid) { xwayland_keyboard_window_ = xid; }
 #endif
   int StartKeyboardCapturer();
@@ -154,6 +159,7 @@ public:
   bool SupportsTextInput() const;
 #if defined(__linux__) && !defined(__OHOS__)
   bool NeedsKeyRepeatRelease() const;
+  void FinishWaylandKeyboardSession();
 #endif
 #ifdef __APPLE__
   bool MacInputMethodActive() const { return mac_keyboard_source_.UsesInputMethod(); }
@@ -199,7 +205,15 @@ public:
 private:
 #if defined(__linux__) && !defined(__OHOS__)
   bool TryDetachEndedWaylandPointer();
+  bool WaylandInputBlocked() const;
+  void UpdateWaylandKeyboardAuthorization();
   std::atomic<uint64_t> wayland_failed_epoch_{0};
+  std::atomic<bool> wayland_portal_capture_{false};
+  std::atomic<bool> wayland_share_reset_{false};
+  std::atomic<bool> wayland_keyboard_reset_{false};
+  std::atomic<bool> wayland_keyboard_pending_{false};
+  std::future<void> wayland_keyboard_request_;
+  uint64_t wayland_mouse_failed_epoch_ = 0;
   unsigned long xwayland_keyboard_window_ = 0;
 #endif
   int InitializeAudioOutput();
@@ -301,7 +315,7 @@ private:
   std::chrono::steady_clock::time_point next_keyboard_capture_retry_{};
 #endif
 #ifdef _WIN32
-  InputOutcome ApplyWindowsButton(const std::string& id, MouseFlag flag,
+  InputOutcome ApplyWindowsButton(const std::string& id, MouseFlag flag, int display,
                                   const std::function<InputOutcome()>& send);
   bool ReconcileWindowsButton(unsigned index);
   void ForgetWindowsButton(unsigned bit);
